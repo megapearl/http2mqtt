@@ -449,7 +449,11 @@ class HTTPHandler(http.server.BaseHTTPRequestHandler):
                 result = make_msg_response(topic, str(payload), qos, retain, msg_id=msg_id, success=True)
                 if idem_key:
                     _IDEMP_STORE[idem_key] = result
-                self._set_response(201, {"Content-Type": "application/json; charset=utf-8"},
+                # The LS110 only treats HTTP 200 as a successful upload; 201
+                # leaves it showing "*<code>" on the Home page even though the
+                # message was published. Keep 201 for other API clients.
+                status = 200 if topic.startswith("youless/") else 201
+                self._set_response(status, {"Content-Type": "application/json; charset=utf-8"},
                                    json.dumps(result).encode("utf-8"))
             except Exception as e:
                 self._set_error(500, str(e), as_json=True)
