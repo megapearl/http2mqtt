@@ -3,6 +3,8 @@ import os
 import sys
 import signal
 import logging
+import threading
+import time
 import json
 import urllib.parse
 import http.server
@@ -38,9 +40,15 @@ EXPORT_JS_PATH       = os.path.join(os.path.dirname(os.path.abspath(__file__)), 
 MAX_TOPIC_LEN        = int(os.environ.get("MAX_TOPIC_LEN", "512"))
 MAX_PAYLOAD_LEN      = int(os.environ.get("MAX_PAYLOAD_LEN", "4096"))
 
+# Logging: a client that posts the same value every second would otherwise
+# write two lines per second into a container log that is never rotated.
+LOG_LEVEL            = os.environ.get("LOG_LEVEL", "INFO").strip().upper()
+LOG_REPEAT_SECONDS   = float(os.environ.get("LOG_REPEAT_SECONDS", "60"))
+
 # Logging setup
+_level = getattr(logging, LOG_LEVEL, logging.INFO)
 logging.basicConfig(
-    level=logging.INFO,
+    level=_level if isinstance(_level, int) else logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
@@ -82,9 +90,40 @@ mqtt_client.loop_start()
 # Naive in-memory idempotency store
 _IDEMP_STORE: Dict[str, Dict[str, Any]] = {}
 
+# Last "Published" line per topic: payload, time it was logged, repeats since.
+_LOG_LOCK = threading.Lock()
+_LOG_STATE: Dict[str, Tuple[str, float, int]] = {}
+_LOG_STATE_MAX = 1024
+
 # =========================
 # Helpers
 # =========================
+def log_published(full_topic: str, payload: str) -> None:
+    """
+    Log a publish. A new value is logged at once; the same value on the same
+    topic at most once per LOG_REPEAT_SECONDS (0 logs every message). The next
+    line for the topic says how many repeats were left out; LOG_LEVEL=DEBUG
+    shows them all.
+    """
+    now = time.monotonic()
+    with _LOG_LOCK:
+        last = _LOG_STATE.get(full_topic)
+        if (last is not None and LOG_REPEAT_SECONDS > 0 and last[0] == payload
+                and now - last[1] < LOG_REPEAT_SECONDS):
+            _LOG_STATE[full_topic] = (payload, last[1], last[2] + 1)
+            skipped = None
+        else:
+            skipped = last[2] if last is not None else 0
+            if last is None and len(_LOG_STATE) >= _LOG_STATE_MAX:
+                _LOG_STATE.clear()
+            _LOG_STATE[full_topic] = (payload, now, 0)
+    if skipped is None:
+        logger.debug("Published to %s: %s", full_topic, payload)
+    elif skipped:
+        logger.info("Published to %s: %s (%d repeats not logged)", full_topic, payload, skipped)
+    else:
+        logger.info("Published to %s: %s", full_topic, payload)
+
 def publish_message(topic: str, payload: str, qos: int = MQTT_QOS, retain: bool = MQTT_RETAIN) -> None:
     """
     Publish a message to MQTT with the configured prefix.
@@ -97,7 +136,7 @@ def publish_message(topic: str, payload: str, qos: int = MQTT_QOS, retain: bool 
     full_topic = f"{TOPIC_PREFIX}{topic.lstrip('/')}"
     result = mqtt_client.publish(full_topic, payload, qos=qos, retain=retain)
     if result.rc == mqtt.MQTT_ERR_SUCCESS:
-        logger.info("Published to %s: %s", full_topic, payload)
+        log_published(full_topic, payload)
     else:
         logger.error("Failed to publish (%s) to %s", result.rc, full_topic)
         raise RuntimeError(f"MQTT publish error: {result.rc}")
@@ -261,6 +300,13 @@ class HTTPHandler(http.server.BaseHTTPRequestHandler):
     server_version = "http2mqtt/1.0"
     sys_version = ""  # don’t leak Python version
 
+    def log_request(self, code="-", size="-"):
+        # A successful publish has its own "Published" line; keep the access
+        # line for errors and for LOG_LEVEL=DEBUG.
+        if isinstance(code, int) and code < 400 and not logger.isEnabledFor(logging.DEBUG):
+            return
+        super().log_request(code, size)
+
     # --- utility responses ---
     def _set_response(self, status: int = 200, headers: Optional[Dict[str, str]] = None, body: bytes = b""):
         self.send_response(status)
@@ -335,9 +381,9 @@ class HTTPHandler(http.server.BaseHTTPRequestHandler):
             self._set_response(204)
             return
 
-        # Static exporter used by the LS110 Meetgegevens page. It runs in the
-        # device's origin and reads the device's own V?…&f=j endpoints.
-        if path in ("/energy-export.js", "/youless-export.js"):
+        # Static exporter used by the LS110 Data page. It runs in the device's
+        # origin and reads the device's own V?…&f=j endpoints.
+        if path == "/energy-export.js":
             try:
                 with open(EXPORT_JS_PATH, "rb") as fh:
                     body = fh.read()

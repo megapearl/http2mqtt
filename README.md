@@ -83,6 +83,8 @@ Service is then available on `http://localhost:8080/`.
 | `API_KEY`             | *(empty)*       | Optional API key for auth (`X-API-Key`)    |
 | `MAX_TOPIC_LEN`       | `512`           | Maximum allowed topic length (characters)  |
 | `MAX_PAYLOAD_LEN`     | `4096`          | Maximum allowed payload length (characters)|
+| `LOG_LEVEL`           | `INFO`          | `DEBUG` also logs every request and repeat |
+| `LOG_REPEAT_SECONDS`  | `60`            | Log an unchanged value on a topic at most once per this many seconds (`0` logs every message) |
 
 ---
 
@@ -168,6 +170,38 @@ http://localhost:8080/
 ```
 
 You get a simple form to publish MQTT messages and see success/failure in-page.
+
+---
+
+### 4. Energy LS110 history export
+
+`GET /energy-export.js` serves the script that the Data page of the patched
+Energy LS110 firmware loads. It runs in the browser, in the device's origin,
+reads the device's history pages one request at a time and saves them as
+`energy-history.csv` or `energy-history.json`. The bridge only serves the file;
+the history itself never passes through it.
+
+---
+
+## 🪵 Logging
+
+A publish is logged as `Published to <topic>: <payload>`. A new value is logged
+at once. A client that repeats the same value on the same topic, such as a
+meter that posts its counter every second, is logged once per
+`LOG_REPEAT_SECONDS`; the next line for that topic ends with
+`(N repeats not logged)`. Requests answered with a status below 400 have no
+access line; errors keep theirs. Set `LOG_LEVEL=DEBUG` to see everything.
+
+---
+
+## 🧪 Tests
+
+```bash
+python3 -m unittest discover -s tests   # bridge, with a stand-in MQTT client
+node tests/test_export.js               # exporter, against a model of the device
+```
+
+Neither needs a broker, a device or an extra package.
 
 ---
 
