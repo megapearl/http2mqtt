@@ -1,5 +1,5 @@
 /*
- * YouLess LS110 history exporter.
+ * Energy LS110 history exporter.
  *
  * Loaded by the firmware's Meetgegevens page (/R) with a <script src> tag.
  * The script runs in the device's origin, so the relative V?... requests are
@@ -56,7 +56,7 @@
     try {
       var data = await collect();
       if (format === 'json') {
-        save('youless-meetgegevens.json',
+        save('energy-meetgegevens.json',
              JSON.stringify({generated: new Date().toISOString(), series: data}, null, 1),
              'application/json');
       } else {
@@ -69,7 +69,7 @@
             rows.push([r.dt, stamp(r.tm, i * r.dt), r.un, quote(text)].join(','));
           });
         });
-        save('youless-meetgegevens.csv', rows.join('\n') + '\n', 'text/csv');
+        save('energy-meetgegevens.csv', rows.join('\n') + '\n', 'text/csv');
       }
     } catch (err) {
       alert('Exporteren mislukt: ' + err.message);

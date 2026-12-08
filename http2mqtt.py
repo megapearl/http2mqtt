@@ -32,7 +32,7 @@ HTTP_IP_ADDRESS      = os.environ.get("HTTP_IP_ADDRESS", "0.0.0.0")
 HTTP_PORT            = int(os.environ.get("HTTP_PORT", "8080"))
 HTTP_PAYLOAD_HEADER  = os.environ.get("HTTP_PAYLOAD_HEADER", "x-payload")
 API_KEY              = os.environ.get("API_KEY")  # optional; if set, require auth
-EXPORT_JS_PATH       = os.path.join(os.path.dirname(os.path.abspath(__file__)), "youless-export.js")
+EXPORT_JS_PATH       = os.path.join(os.path.dirname(os.path.abspath(__file__)), "energy-export.js")
 
 # Limits (basic sanity guardrails; optional)
 MAX_TOPIC_LEN        = int(os.environ.get("MAX_TOPIC_LEN", "512"))
@@ -337,7 +337,7 @@ class HTTPHandler(http.server.BaseHTTPRequestHandler):
 
         # Static exporter used by the LS110 Meetgegevens page. It runs in the
         # device's origin and reads the device's own V?…&f=j endpoints.
-        if path == "/youless-export.js":
+        if path in ("/energy-export.js", "/youless-export.js"):
             try:
                 with open(EXPORT_JS_PATH, "rb") as fh:
                     body = fh.read()
