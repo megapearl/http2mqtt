@@ -1,36 +1,21 @@
-# Use a smaller, security-focused base image
-FROM python:3.11-alpine AS builder
+# paho-mqtt is pure Python, so no build stage or compiler is needed.
+FROM python:3.12-alpine
 
-# Install build dependencies
-RUN apk add --no-cache --virtual .build-deps \
-        gcc musl-dev linux-headers \
-    && pip install --no-cache-dir --upgrade pip setuptools wheel
-
-# Copy source and build
 WORKDIR /app
 COPY requirements.txt .
-RUN pip wheel --no-cache-dir --no-deps --wheel-dir /wheels -r requirements.txt
-COPY . .
+RUN pip install --no-cache-dir -r requirements.txt
 
-# Final stage: minimal runtime image
-FROM python:3.11-alpine
-
-# Copy wheels and install
-COPY --from=builder /wheels /wheels
-RUN pip install --no-cache-dir --no-index --find-links=/wheels paho-mqtt
-
-# Copy application code
-COPY --from=builder /app /app
-WORKDIR /app
+COPY http2mqtt.py energy-export.js ./
 
 # Drop root privileges for security
 RUN addgroup -S http2mqtt && adduser -S http2mqtt -G http2mqtt
 USER http2mqtt
 
-# Expose HTTP port
 EXPOSE 8080
-
-# Use a unbuffered stdout for easier logging
 ENV PYTHONUNBUFFERED=1
+
+# Unhealthy while the broker is not connected (/v1/health answers 503 then).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD wget -q -O /dev/null "http://127.0.0.1:${HTTP_PORT:-8080}/v1/health" || exit 1
 
 CMD ["python", "http2mqtt.py"]

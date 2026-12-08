@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
+import hmac
 import os
+import re
 import sys
 import signal
 import logging
@@ -9,6 +11,7 @@ import json
 import urllib.parse
 import http.server
 import socketserver
+from collections import OrderedDict
 from typing import Tuple, Dict, Any, Optional
 
 import paho.mqtt.client as mqtt
@@ -39,6 +42,13 @@ EXPORT_JS_PATH       = os.path.join(os.path.dirname(os.path.abspath(__file__)), 
 # Limits (basic sanity guardrails; optional)
 MAX_TOPIC_LEN        = int(os.environ.get("MAX_TOPIC_LEN", "512"))
 MAX_PAYLOAD_LEN      = int(os.environ.get("MAX_PAYLOAD_LEN", "4096"))
+# A POST body holds topic, payload and a few short fields; anything larger is refused unread.
+MAX_BODY_LEN         = MAX_TOPIC_LEN + MAX_PAYLOAD_LEN + 4096
+IDEMP_MAX            = 1024
+IDEMP_TTL_SECONDS    = 24 * 3600
+# GET is what cameras and SIP phones call: events, not states. Empty means MQTT_RETAIN.
+_legacy_retain       = os.environ.get("LEGACY_GET_RETAIN", "").strip()
+LEGACY_GET_RETAIN    = bool(int(_legacy_retain)) if _legacy_retain else None
 
 # Logging: a client that posts the same value every second would otherwise
 # write two lines per second into a container log that is never rotated.
@@ -84,11 +94,24 @@ try:
 except Exception:
     pass
 
-mqtt_client.connect(MQTT_BROKER, MQTT_PORT)
+# connect_async: a broker that is down at start must not crash the bridge; the
+# loop keeps retrying and /v1/health reports the state meanwhile.
+mqtt_client.connect_async(MQTT_BROKER, MQTT_PORT)
 mqtt_client.loop_start()
+STARTED = time.time()
 
-# Naive in-memory idempotency store
-_IDEMP_STORE: Dict[str, Dict[str, Any]] = {}
+class Unavailable(Exception):
+    """The broker is not connected; answered with 503."""
+
+# Idempotency-Key -> (time stored, answer); oldest first, bounded in size and age.
+_IDEMP_LOCK = threading.Lock()
+_IDEMP_STORE: "OrderedDict[str, Tuple[float, Dict[str, Any]]]" = OrderedDict()
+
+# Per topic: last payload, wall-clock time and message count, for the page and /v1/stats.
+_STATS_LOCK = threading.Lock()
+_STATS: "OrderedDict[str, Tuple[str, float, int]]" = OrderedDict()
+_STATS_MAX = 1024
+_TOTAL = {"published": 0, "failed": 0}
 
 # Last "Published" line per topic: payload, time it was logged, repeats since.
 _LOG_LOCK = threading.Lock()
@@ -130,16 +153,64 @@ def publish_message(topic: str, payload: str, qos: int = MQTT_QOS, retain: bool 
     """
     if not topic or len(topic) > MAX_TOPIC_LEN:
         raise ValueError(f"Topic invalid/too long (max {MAX_TOPIC_LEN})")
+    if re.search(r"[+#\x00]", topic):
+        raise ValueError("Topic may not contain '+', '#' or NUL")
     if payload is None or len(str(payload)) > MAX_PAYLOAD_LEN:
         raise ValueError(f"Payload missing/too long (max {MAX_PAYLOAD_LEN})")
+    if qos not in (0, 1, 2):
+        raise ValueError("qos must be 0, 1 or 2")
 
     full_topic = f"{TOPIC_PREFIX}{topic.lstrip('/')}"
+    # Without a connection paho would queue QoS 1/2 messages and report success;
+    # the client is told instead, and nothing stale is delivered on reconnect.
+    if not mqtt_client.is_connected():
+        _count(full_topic, payload, ok=False)
+        logger.error("Not connected to the broker; not published to %s", full_topic)
+        raise Unavailable("MQTT broker not connected")
     result = mqtt_client.publish(full_topic, payload, qos=qos, retain=retain)
     if result.rc == mqtt.MQTT_ERR_SUCCESS:
+        _count(full_topic, payload, ok=True)
         log_published(full_topic, payload)
     else:
+        _count(full_topic, payload, ok=False)
         logger.error("Failed to publish (%s) to %s", result.rc, full_topic)
         raise RuntimeError(f"MQTT publish error: {result.rc}")
+
+def _count(full_topic: str, payload: str, ok: bool) -> None:
+    with _STATS_LOCK:
+        if not ok:
+            _TOTAL["failed"] += 1
+            return
+        _TOTAL["published"] += 1
+        last = _STATS.pop(full_topic, None)
+        _STATS[full_topic] = (payload, time.time(), (last[2] if last else 0) + 1)
+        while len(_STATS) > _STATS_MAX:
+            _STATS.popitem(last=False)
+
+def stats() -> Dict[str, Any]:
+    with _STATS_LOCK:
+        topics = [{"topic": t, "payload": p, "last": round(ts), "count": n}
+                  for t, (p, ts, n) in reversed(_STATS.items())]
+        totals = dict(_TOTAL)
+    return {"mqtt_connected": mqtt_client.is_connected(), "broker": f"{MQTT_BROKER}:{MQTT_PORT}",
+            "uptime_seconds": round(time.time() - STARTED), **totals, "topics": topics}
+
+def idempotent_get(key: str) -> Optional[Dict[str, Any]]:
+    now = time.time()
+    with _IDEMP_LOCK:
+        while _IDEMP_STORE:
+            oldest = next(iter(_IDEMP_STORE.values()))
+            if now - oldest[0] < IDEMP_TTL_SECONDS:
+                break
+            _IDEMP_STORE.popitem(last=False)
+        hit = _IDEMP_STORE.get(key)
+        return hit[1] if hit else None
+
+def idempotent_put(key: str, answer: Dict[str, Any]) -> None:
+    with _IDEMP_LOCK:
+        _IDEMP_STORE[key] = (time.time(), answer)
+        while len(_IDEMP_STORE) > IDEMP_MAX:
+            _IDEMP_STORE.popitem(last=False)
 
 def coerce_bool(val: Any, default: bool = False) -> bool:
     if val is None:
@@ -164,6 +235,9 @@ def make_msg_response(topic: str, payload: str, qos: int, retain: bool,
         "result": {"success": bool(success)},
     }
 
+def api_key_ok(provided: Optional[str]) -> bool:
+    return not API_KEY or (provided is not None and hmac.compare_digest(provided.encode(), API_KEY.encode()))
+
 def require_api_key(handler: "HTTPHandler", qs: Optional[Dict[str, Any]] = None) -> bool:
     """
     Enforce API key when configured.
@@ -179,7 +253,7 @@ def require_api_key(handler: "HTTPHandler", qs: Optional[Dict[str, Any]] = None)
     if not provided and handler.command == "GET" and isinstance(qs, dict):
         provided = qs.get("apikey")
 
-    if provided == API_KEY:
+    if api_key_ok(provided):
         return True
 
     wants_json = True
@@ -202,7 +276,7 @@ def parse_json_or_form(handler: "HTTPHandler", raw_body: str):
         except json.JSONDecodeError:
             handler._set_error(400, "Invalid JSON body", as_json=True)
             return None, None
-    elif ctype in ("application/x-www-form-urlencoded", "multipart/form-data", ""):
+    elif ctype in ("application/x-www-form-urlencoded", ""):
         data = urllib.parse.parse_qs(raw_body or "", keep_blank_values=True)
         flat = {k: (v[-1] if isinstance(v, list) else v) for k, v in data.items()}
         return flat, "form"
@@ -309,7 +383,7 @@ def render_usage(base: str) -> str:
             <td>Message text, at most {MAX_PAYLOAD_LEN} characters. Not empty.</td></tr>
         <tr><td><code>qos</code></td><td>query or body</td><td>{MQTT_QOS}</td>
             <td>0 at most once, 1 at least once, 2 exactly once.</td></tr>
-        <tr><td><code>retain</code></td><td>query or body</td><td>{int(MQTT_RETAIN)}</td>
+        <tr><td><code>retain</code></td><td>query or body</td><td>{int(MQTT_RETAIN) if LEGACY_GET_RETAIN is None else f"GET {int(LEGACY_GET_RETAIN)}, POST {int(MQTT_RETAIN)}"}</td>
             <td>1 keeps the last value on the broker for new subscribers (states, meter readings);
                 0 for events such as a doorbell press.</td></tr>
         <tr><td><code>format=json</code></td><td>GET query</td><td>&mdash;</td>
@@ -325,11 +399,13 @@ def render_usage(base: str) -> str:
         <tr><th>Code</th><th>Meaning</th></tr>
         <tr><td>200</td><td>Published through GET or this form.</td></tr>
         <tr><td>201</td><td>Published through POST; the body holds the message.</td></tr>
-        <tr><td>400</td><td>Topic or payload missing, too long, or invalid JSON.</td></tr>
+        <tr><td>400</td><td>Topic or payload missing or too long, <code>+</code>/<code>#</code> in the topic, qos not 0..2, or invalid JSON.</td></tr>
         <tr><td>401</td><td>API key missing or wrong.</td></tr>
-        <tr><td>404</td><td>Unknown path. A GET to <code>/v1/messages</code> needs both <code>topic</code> and <code>payload</code>.</td></tr>
+        <tr><td>404</td><td>Unknown path.</td></tr>
+        <tr><td>413</td><td>Body larger than {MAX_BODY_LEN} bytes.</td></tr>
         <tr><td>415</td><td>Body is not JSON or form data.</td></tr>
         <tr><td>500</td><td>The MQTT client refused the message.</td></tr>
+        <tr><td>503</td><td>Not connected to the broker; nothing was published or queued.</td></tr>
       </table>
     </details>
 
@@ -346,11 +422,47 @@ def render_usage(base: str) -> str:
     <details>
       <summary>Other endpoints</summary>
       <table>
-        <tr><td><code>GET /v1/health</code></td><td>Liveness check, <code>{{"status":"ok"}}</code>.</td></tr>
+        <tr><td><code>GET /v1/health</code></td><td><code>200 {{"status":"ok","mqtt":"connected"}}</code>, or 503 with <code>degraded</code> while the broker is down.</td></tr>
+        <tr><td><code>GET /v1/stats</code></td><td>Connection, counters and every topic's last payload, time and count (needs the key when one is set).</td></tr>
         <tr><td><code>GET /v1/config</code></td><td>Prefix, defaults, limits and whether a key is required.</td></tr>
         <tr><td><code>GET /energy-export.js</code></td><td>History exporter loaded by the patched Energy LS110 Data page.</td></tr>
       </table>
     </details>"""
+
+def _ago(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    for unit, size in (("d", 86400), ("h", 3600), ("min", 60)):
+        if seconds >= size:
+            return f"{seconds // size} {unit} ago"
+    return f"{seconds} s ago"
+
+def render_activity(limit: int = 25) -> str:
+    """
+    Connection state and the most recent topics. With an API key the topics
+    stay behind it (/v1/stats), as publishing does.
+    """
+    st = stats()
+    state = ('<span class="dot up"></span> connected' if st["mqtt_connected"]
+             else '<span class="dot down"></span> <strong>not connected</strong>')
+    head = (f"<p class=\"info\">Broker <code>{_html_escape(st['broker'])}</code>: {state} &middot; "
+            f"up {_ago(st['uptime_seconds']).replace(' ago', '')} &middot; "
+            f"{st['published']} published, {st['failed']} failed since start</p>")
+    if API_KEY:
+        return head
+    rows = st["topics"][:limit]
+    if not rows:
+        return head + "<p class=\"info\">No messages since start.</p>"
+    now = time.time()
+    body = "".join(
+        f"<tr><td><code>{_html_escape(r['topic'])}</code></td>"
+        f"<td><code>{_html_escape(r['payload'][:80])}{'…' if len(r['payload']) > 80 else ''}</code></td>"
+        f"<td>{r['count']}</td><td>{_ago(now - r['last'])}</td></tr>"
+        for r in rows)
+    more = (f"<p class=\"info\">{len(st['topics']) - limit} more in <code>/v1/stats</code>.</p>"
+            if len(st["topics"]) > limit else "")
+    return (head + "<details><summary>Recent topics</summary><table>"
+            "<tr><th>Topic</th><th>Last payload</th><th>Count</th><th>Last</th></tr>"
+            f"{body}</table>{more}</details>")
 
 def render_page(status: Optional[Dict[str, Any]] = None, base: str = "") -> bytes:
     """
@@ -391,7 +503,7 @@ def render_page(status: Optional[Dict[str, Any]] = None, base: str = "") -> byte
     h1 {{ text-align: center; font-size: 1.6em; margin-top: 0; }}
     h2 {{ font-size: 1.25em; margin-top: 28px; border-top: 1px solid var(--line); padding-top: 18px; }}
     label {{ display: block; margin-top: 14px; font-weight: 600; }}
-    input[type=text], input[type=number] {{ width: 100%; padding: 9px; margin-top: 6px; box-sizing: border-box; border:1px solid var(--line); border-radius:8px; background: var(--card); color: var(--fg); }}
+    input[type=text], input[type=number], input[type=password] {{ width: 100%; padding: 9px; margin-top: 6px; box-sizing: border-box; border:1px solid var(--line); border-radius:8px; background: var(--card); color: var(--fg); }}
     input[type=checkbox] {{ margin-top: 10px; }}
     button {{ margin-top: 20px; width: 100%; padding: 12px; background: var(--accent); color: #fff; border: none; border-radius: 8px; font-size: 1em; cursor: pointer; }}
     button:hover {{ background: var(--accent-hover); }}
@@ -408,6 +520,8 @@ def render_page(status: Optional[Dict[str, Any]] = None, base: str = "") -> byte
     th, td {{ text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--line); }}
     code {{ background: var(--code); padding: 2px 5px; border-radius: 6px; overflow-wrap: anywhere; }}
     pre {{ background: var(--code); padding: 10px 12px; border-radius: 8px; overflow-x: auto; }}
+    .dot {{ display: inline-block; width: .6em; height: .6em; border-radius: 50%; vertical-align: middle; }}
+    .dot.up {{ background: #2e9d4f; }} .dot.down {{ background: #d33; }}
     pre code {{ background: none; padding: 0; white-space: pre; overflow-wrap: normal; }}
   </style>
 </head>
@@ -416,12 +530,14 @@ def render_page(status: Optional[Dict[str, Any]] = None, base: str = "") -> byte
     <h1>HTTP → MQTT Bridge</h1>
     <p class="info">Topic prefix: <code>{_html_escape(TOPIC_PREFIX)}</code> &middot;
       default QoS {MQTT_QOS} &middot; retain {'on' if MQTT_RETAIN else 'off'} by default</p>
+    {render_activity()}
     {banner}
     <form method="post" action="/publish">
       <label>Topic:<input type="text" name="topic" placeholder="e.g. home/sensor/temp" required></label>
       <label>Payload:<input type="text" name="payload" placeholder="e.g. 23.5" required></label>
       <label>QoS:<input type="number" name="qos" min="0" max="2" value="{MQTT_QOS}" required></label>
       <label><input type="checkbox" name="retain" {'checked' if MQTT_RETAIN else ''}> Retain message</label>
+      {'<label>API key:<input type="password" name="apikey" autocomplete="off" required></label>' if API_KEY else ''}
       <button type="submit">Publish</button>
     </form>
     {render_usage(base)}
@@ -429,6 +545,8 @@ def render_page(status: Optional[Dict[str, Any]] = None, base: str = "") -> byte
 </body>
 </html>"""
     return html.encode("utf-8")
+
+_APIKEY_IN_URL = re.compile(r"([?&]apikey=)[^&\s]*", re.IGNORECASE)
 
 SECURE_DEFAULT_HEADERS = {
     # Basic security hygiene for a simple app
@@ -451,7 +569,8 @@ class HTTPHandler(http.server.BaseHTTPRequestHandler):
         # line for errors and for LOG_LEVEL=DEBUG.
         if isinstance(code, int) and code < 400 and not logger.isEnabledFor(logging.DEBUG):
             return
-        super().log_request(code, size)
+        # An old device sends its key in the URL; keep it out of the log.
+        self.log_message('"%s" %s %s', _APIKEY_IN_URL.sub(r"\1***", self.requestline), str(code), str(size))
 
     # --- utility responses ---
     def _set_response(self, status: int = 200, headers: Optional[Dict[str, str]] = None, body: bytes = b""):
@@ -507,6 +626,38 @@ class HTTPHandler(http.server.BaseHTTPRequestHandler):
         flat = {k: (v[0] if isinstance(v, list) and v else "") for k, v in qs.items()}
         return parsed, flat
 
+    # --- publishing, shared by every route ---
+    def _publish(self, topic: str, payload: Any, qos: int, retain: bool, as_json: bool,
+                 status: int, html_title: str, idem_key: Optional[str] = None) -> None:
+        if not topic or payload is None or str(payload) == "":
+            self._set_error(400, "Fields 'topic' and 'payload' are required.", as_json=as_json)
+            return
+        try:
+            publish_message(topic, str(payload), qos, retain)
+        except ValueError as e:
+            self._set_error(400, str(e), as_json=as_json)
+            return
+        except Unavailable as e:
+            self._set_error(503, str(e), as_json=as_json)
+            return
+        except Exception as e:
+            self._set_error(500, str(e), as_json=as_json)
+            return
+        msg_id = os.urandom(8).hex() if status == 201 else None
+        answer = make_msg_response(topic, str(payload), qos, retain, msg_id=msg_id, success=True)
+        if idem_key:
+            idempotent_put(idem_key, answer)
+        if as_json:
+            self._set_response(status, {"Content-Type": "application/json; charset=utf-8"},
+                               json.dumps(answer).encode("utf-8"))
+        else:
+            page = self._page({"ok": True, "title": html_title, "details": answer})
+            self._set_response(status, {"Content-Type": "text/html; charset=utf-8"}, page)
+
+    def _json(self, status: int, obj: Any) -> None:
+        self._set_response(status, {"Content-Type": "application/json; charset=utf-8"},
+                           json.dumps(obj).encode("utf-8"))
+
     # --- GET ---
     def do_GET(self):
         parsed, qs = self._parse_query(self.path)
@@ -517,19 +668,26 @@ class HTTPHandler(http.server.BaseHTTPRequestHandler):
             self._set_response(200, {"Content-Type": "text/html; charset=utf-8"}, self._page())
             return
 
-        # Health
+        # Health: 503 while the broker is not connected, so a probe sees it.
         if path == "/v1/health":
-            self._set_response(200, {"Content-Type": "application/json; charset=utf-8"},
-                               json.dumps({"status": "ok"}).encode("utf-8"))
+            up = mqtt_client.is_connected()
+            self._json(200 if up else 503, {"status": "ok" if up else "degraded",
+                                            "mqtt": "connected" if up else "disconnected"})
             return
 
-        # Config
         if path == "/v1/config":
-            cfg = {"topic_prefix": TOPIC_PREFIX, "qos_default": MQTT_QOS, "retain_default": MQTT_RETAIN,
-                   "auth_required": bool(API_KEY), "max_topic_len": MAX_TOPIC_LEN,
-                   "max_payload_len": MAX_PAYLOAD_LEN}
-            self._set_response(200, {"Content-Type": "application/json; charset=utf-8"},
-                               json.dumps(cfg).encode("utf-8"))
+            self._json(200, {"topic_prefix": TOPIC_PREFIX, "qos_default": MQTT_QOS,
+                             "retain_default": MQTT_RETAIN,
+                             "legacy_get_retain": MQTT_RETAIN if LEGACY_GET_RETAIN is None else LEGACY_GET_RETAIN,
+                             "auth_required": bool(API_KEY), "max_topic_len": MAX_TOPIC_LEN,
+                             "max_payload_len": MAX_PAYLOAD_LEN})
+            return
+
+        # Recent topics; behind the API key when one is set, like publishing.
+        if path == "/v1/stats":
+            if not require_api_key(self, qs):
+                return
+            self._json(200, stats())
             return
 
         # Favicon
@@ -550,136 +708,99 @@ class HTTPHandler(http.server.BaseHTTPRequestHandler):
                                      "Cache-Control": "no-cache"}, body)
             return
 
-        # Legacy GET publish (for old SIP phones)
-        if path == "/v1/messages" and "topic" in qs and "payload" in qs:
+        # Legacy GET publish (cameras, SIP phones)
+        if path == "/v1/messages":
+            as_json = self._wants_json(qs)
+            if "topic" not in qs or "payload" not in qs:
+                self._set_error(400, "GET /v1/messages needs topic and payload: "
+                                     "/v1/messages?topic=...&payload=...", as_json=as_json)
+                return
             if not require_api_key(self, qs):
                 return
-            topic   = (qs.get("topic") or "").strip()
-            payload = qs.get("payload")
-            qos     = coerce_int(qs.get("qos"), MQTT_QOS)
-            retain  = coerce_bool(qs.get("retain"), MQTT_RETAIN)
-
-            if not topic or payload is None or payload == "":
-                self._set_error(400, "Fields 'topic' and 'payload' are required.", as_json=self._wants_json(qs))
-                return
-
-            try:
-                publish_message(topic, str(payload), qos, retain)
-                response = make_msg_response(topic, str(payload), qos, retain, success=True)
-                if self._wants_json(qs):
-                    self._set_response(200, {"Content-Type": "application/json; charset=utf-8"},
-                                       json.dumps(response).encode("utf-8"))
-                else:
-                    status = {"ok": True, "title": "MQTT publish succeeded (via GET)", "details": response}
-                    self._set_response(200, {"Content-Type": "text/html; charset=utf-8"}, self._page(status))
-            except Exception as e:
-                self._set_error(500, str(e), as_json=self._wants_json(qs))
+            default_retain = MQTT_RETAIN if LEGACY_GET_RETAIN is None else LEGACY_GET_RETAIN
+            self._publish((qs.get("topic") or "").strip(), qs.get("payload"),
+                          coerce_int(qs.get("qos"), MQTT_QOS), coerce_bool(qs.get("retain"), default_retain),
+                          as_json, 200, "MQTT publish succeeded (via GET)")
             return
 
         # Not found
         self._set_error(404, "Not found", as_json=True)
 
     # --- POST ---
+    def _read_body(self) -> Optional[str]:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self._set_error(400, "Invalid Content-Length", as_json=True)
+            return None
+        if length < 0 or length > MAX_BODY_LEN:
+            self.close_connection = True
+            self._set_error(413, f"Body too large (max {MAX_BODY_LEN} bytes)", as_json=True)
+            return None
+        try:
+            return self.rfile.read(length).decode("utf-8")
+        except UnicodeDecodeError:
+            self._set_error(400, "Body is not valid UTF-8", as_json=True)
+            return None
+
     def do_POST(self):
-        # For POST, header auth only (no query fallback)
-        if not require_api_key(self, None):
+        path = urllib.parse.urlparse(self.path).path
+        form_page = path == "/publish"
+
+        # The HTML form cannot send a header, so /publish checks a form field after parsing.
+        if not form_page and not require_api_key(self, None):
             return
 
-        length = int(self.headers.get("Content-Length", 0))
-        raw = self.rfile.read(length).decode("utf-8")
+        raw = self._read_body()
+        if raw is None:
+            return
 
-        parsed = urllib.parse.urlparse(self.path)
-        path = parsed.path
-
-        # Idempotency
         idem_key = self.headers.get("Idempotency-Key")
-        if idem_key and idem_key in _IDEMP_STORE:
-            prior = _IDEMP_STORE[idem_key]
-            self._set_response(201, {"Content-Type": "application/json; charset=utf-8"},
-                               json.dumps(prior).encode("utf-8"))
-            return
+        if idem_key and not form_page:
+            prior = idempotent_get(idem_key)
+            if prior is not None:
+                self._json(201, prior)
+                return
 
         data, how = parse_json_or_form(self, raw)
         if data is None:
             return  # error already returned
+        if not isinstance(data, dict):
+            self._set_error(400, "JSON body must be an object", as_json=True)
+            return
 
         # Allow payload via header override
         header_payload = self.headers.get(HTTP_PAYLOAD_HEADER)
         if header_payload is not None:
             data["payload"] = header_payload
 
+        qos = coerce_int(data.get("qos"), MQTT_QOS)
+        retain = coerce_bool(data.get("retain"), MQTT_RETAIN)
+
         # Route: POST /v1/messages
         if path == "/v1/messages":
-            topic = (str(data.get("topic") or "")).strip()
-            payload = data.get("payload")
-            qos = coerce_int(data.get("qos"), MQTT_QOS)
-            retain = coerce_bool(data.get("retain"), MQTT_RETAIN)
-
-            if not topic or payload is None or str(payload) == "":
-                self._set_error(400, "Fields 'topic' and 'payload' are required.", as_json=True)
-                return
-
-            try:
-                publish_message(topic, str(payload), qos, retain)
-                msg_id = os.urandom(8).hex()
-                result = make_msg_response(topic, str(payload), qos, retain, msg_id=msg_id, success=True)
-                if idem_key:
-                    _IDEMP_STORE[idem_key] = result
-                self._set_response(201, {"Content-Type": "application/json; charset=utf-8"},
-                                   json.dumps(result).encode("utf-8"))
-            except Exception as e:
-                self._set_error(500, str(e), as_json=True)
+            self._publish(str(data.get("topic") or "").strip(), data.get("payload"), qos, retain,
+                          True, 201, "", idem_key)
             return
 
         # Route: POST /v1/topics/{topic}/messages
         prefix = "/v1/topics/"
         suffix = "/messages"
         if path.startswith(prefix) and path.endswith(suffix) and len(path) > len(prefix) + len(suffix):
-            topic_enc = path[len(prefix):-len(suffix)]
-            topic = urllib.parse.unquote(topic_enc).strip("/")
-            payload = data.get("payload")
-            qos = coerce_int(data.get("qos"), MQTT_QOS)
-            retain = coerce_bool(data.get("retain"), MQTT_RETAIN)
-
-            if not topic or payload is None or str(payload) == "":
-                self._set_error(400, "Path topic and body 'payload' are required.", as_json=True)
-                return
-
-            try:
-                publish_message(topic, str(payload), qos, retain)
-                msg_id = os.urandom(8).hex()
-                result = make_msg_response(topic, str(payload), qos, retain, msg_id=msg_id, success=True)
-                if idem_key:
-                    _IDEMP_STORE[idem_key] = result
-                # REST-correct 201; the LS110 accepts 200 and 201 in 1.2.3-cb.
-                self._set_response(201, {"Content-Type": "application/json; charset=utf-8"},
-                                   json.dumps(result).encode("utf-8"))
-            except Exception as e:
-                self._set_error(500, str(e), as_json=True)
+            topic = urllib.parse.unquote(path[len(prefix):-len(suffix)]).strip("/")
+            # REST-correct 201; the LS110 accepts 200 and 201 in 1.2.3-cb.
+            self._publish(topic, data.get("payload"), qos, retain, True, 201, "", idem_key)
             return
 
         # UI convenience: /publish from HTML form (renders banner)
-        if path == "/publish":
-            topic = (str(data.get("topic") or "")).strip()
-            payload = data.get("payload")
-            qos = coerce_int(data.get("qos"), MQTT_QOS)
-            retain = ("retain" in data) if how == "form" else coerce_bool(data.get("retain"), MQTT_RETAIN)
-
-            if not topic or payload is None or str(payload) == "":
-                self._set_response(
-                    400,
-                    {"Content-Type": "text/html; charset=utf-8"},
-                    self._page({"ok": False, "title": "Validation error", "details": {"topic": topic, "payload": payload}}),
-                )
+        if form_page:
+            if API_KEY and not api_key_ok(self.headers.get("X-API-Key") or data.get("apikey")):
+                self._set_error(401, "Unauthorized: fill in the API key", as_json=False)
                 return
-            try:
-                publish_message(topic, str(payload), qos, retain)
-                status = {"ok": True, "title": "MQTT publish succeeded",
-                          "details": make_msg_response(topic, str(payload), qos, retain)}
-                self._set_response(200, {"Content-Type": "text/html; charset=utf-8"}, self._page(status))
-            except Exception as e:
-                self._set_response(500, {"Content-Type": "text/html; charset=utf-8"},
-                                   self._page({"ok": False, "title": "Publish failed", "details": {"error": str(e)}}))
+            if how == "form":
+                retain = "retain" in data
+            self._publish(str(data.get("topic") or "").strip(), data.get("payload"), qos, retain,
+                          False, 200, "MQTT publish succeeded")
             return
 
         # Not found
@@ -694,21 +815,20 @@ def run():
     logger.info(f"HTTP server is running on {HTTP_IP_ADDRESS}:{HTTP_PORT}")
 
     def shutdown_handler(signum, frame):
+        # The handler runs in the thread of serve_forever(); calling shutdown()
+        # here would wait for that loop forever, so it runs in its own thread.
         logger.info("Shutting down server and MQTT client...")
-        try:
-            server.shutdown()
-        except Exception:
-            pass
-        mqtt_client.loop_stop()
-        try:
-            mqtt_client.disconnect()
-        except Exception:
-            pass
-        sys.exit(0)
+        threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGINT, shutdown_handler)
     signal.signal(signal.SIGTERM, shutdown_handler)
     server.serve_forever()
+    server.server_close()
+    try:
+        mqtt_client.disconnect()
+    except Exception:
+        pass
+    mqtt_client.loop_stop()
 
 if __name__ == "__main__":
     run()

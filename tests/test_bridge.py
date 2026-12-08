@@ -19,6 +19,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 class FakeClient:
     published = []
     rc = 0
+    connected = True
 
     def __init__(self, *args, **kwargs):
         pass
@@ -29,7 +30,16 @@ class FakeClient:
     def reconnect_delay_set(self, **kwargs):
         pass
 
-    def connect(self, host, port):
+    def connect_async(self, host, port):
+        pass
+
+    def is_connected(self):
+        return FakeClient.connected
+
+    def disconnect(self):
+        pass
+
+    def loop_stop(self):
         pass
 
     def loop_start(self):
@@ -87,15 +97,22 @@ class BridgeTest(unittest.TestCase):
         self.bridge._LOG_STATE.clear()
         FakeClient.published.clear()
         FakeClient.rc = 0
+        FakeClient.connected = True
+        self.bridge.API_KEY = None
+        self.bridge.LEGACY_GET_RETAIN = None
+        self.bridge._IDEMP_STORE.clear()
+        self.bridge._STATS.clear()
+        self.bridge._TOTAL.update(published=0, failed=0)
         self.access.clear()
 
     def tearDown(self):
         self.bridge.logger.removeHandler(self.log)
 
-    def request(self, method, path, body=None):
+    def request(self, method, path, body=None, headers=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-        headers = {"Content-Type": "application/x-www-form-urlencoded"} if body is not None else {}
-        conn.request(method, path, body=body, headers=headers)
+        hdrs = {"Content-Type": "application/x-www-form-urlencoded"} if body is not None else {}
+        hdrs.update(headers or {})
+        conn.request(method, path, body=body, headers=hdrs)
         response = conn.getresponse()
         data = response.read()
         conn.close()
@@ -197,13 +214,111 @@ class BridgeTest(unittest.TestCase):
         status, data = self.request("GET", "/v1/config")
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(data), {"topic_prefix": "test/", "qos_default": 1, "retain_default": False,
-                                            "auth_required": False, "max_topic_len": 512,
+                                            "legacy_get_retain": False, "auth_required": False, "max_topic_len": 512,
                                             "max_payload_len": 4096})
 
     def test_health(self):
         status, data = self.request("GET", "/v1/health")
-        self.assertEqual((status, json.loads(data)), (200, {"status": "ok"}))
+        self.assertEqual((status, json.loads(data)), (200, {"status": "ok", "mqtt": "connected"}))
         self.assertEqual(self.access, [])
+
+    def test_without_a_broker_health_and_publish_answer_503(self):
+        FakeClient.connected = False
+        status, data = self.request("GET", "/v1/health")
+        self.assertEqual((status, json.loads(data)["mqtt"]), (503, "disconnected"))
+        self.assertEqual(self.request("GET", "/v1/messages?topic=cam&payload=ON&format=json")[0], 503)
+        self.assertEqual(self.request("POST", "/v1/topics/meter/messages", "payload=7")[0], 503)
+        self.assertEqual(FakeClient.published, [])
+
+    def test_invalid_qos_and_wildcards_are_client_errors(self):
+        self.assertEqual(self.request("GET", "/v1/messages?topic=cam&payload=ON&qos=5&format=json")[0], 400)
+        self.assertEqual(self.request("POST", "/v1/topics/a%2B/messages", "payload=1")[0], 400)
+        self.assertEqual(self.request("GET", "/v1/messages?topic=a/%23&payload=1&format=json")[0], 400)
+        self.assertEqual(FakeClient.published, [])
+
+    def test_get_without_payload_explains_the_form(self):
+        status, data = self.request("GET", "/v1/messages?topic=cam&format=json")
+        self.assertEqual(status, 400)
+        self.assertIn("topic=...&payload=...", json.loads(data)["error"])
+
+    def test_bodies_that_are_too_large_or_not_utf8_or_multipart_are_refused(self):
+        big = "payload=" + "x" * (self.bridge.MAX_BODY_LEN + 1)
+        self.assertEqual(self.request("POST", "/v1/topics/a/messages", big)[0], 413)
+        self.assertEqual(self.request("POST", "/v1/topics/a/messages", b"payload=\xff")[0], 400)
+        self.assertEqual(self.request("POST", "/v1/topics/a/messages", "payload=1",
+                                      {"Content-Type": "multipart/form-data; boundary=x"})[0], 415)
+        self.assertEqual(self.request("POST", "/v1/messages", "[1]",
+                                      {"Content-Type": "application/json"})[0], 400)
+        self.assertEqual(FakeClient.published, [])
+
+    def test_idempotency_key_publishes_once_and_the_store_is_bounded(self):
+        hdr = {"Idempotency-Key": "k1"}
+        first = self.request("POST", "/v1/topics/a/messages", "payload=1", hdr)
+        second = self.request("POST", "/v1/topics/a/messages", "payload=1", hdr)
+        self.assertEqual(first, second)
+        self.assertEqual(len(FakeClient.published), 1)
+        for i in range(self.bridge.IDEMP_MAX + 5):
+            self.bridge.idempotent_put("x%d" % i, {})
+        self.assertEqual(len(self.bridge._IDEMP_STORE), self.bridge.IDEMP_MAX)
+        self.assertIsNone(self.bridge.idempotent_get("k1"))
+
+    def test_api_key_is_checked_and_kept_out_of_the_log(self):
+        self.bridge.API_KEY = "s3cret"
+        self.assertEqual(self.request("GET", "/v1/messages?topic=a&payload=1&apikey=wrong&format=json")[0], 401)
+        self.assertEqual(self.request("GET", "/v1/messages?topic=a&payload=1&apikey=s3cret&format=json")[0], 200)
+        self.assertEqual(self.request("POST", "/v1/topics/a/messages", "payload=1")[0], 401)
+        self.assertEqual(self.request("POST", "/v1/topics/a/messages", "payload=1", {"X-API-Key": "s3cret"})[0], 201)
+        self.assertEqual(self.request("GET", "/v1/stats")[0], 401)
+        self.assertTrue(self.access)
+        self.assertFalse([line for line in self.access if "wrong" in line or "s3cret" in line])
+        self.assertIn("apikey=***", self.access[0])
+
+    def test_web_form_takes_the_api_key_as_a_field(self):
+        self.bridge.API_KEY = "s3cret"
+        self.assertIn('name="apikey"', self.request("GET", "/")[1].decode())
+        self.assertEqual(self.request("POST", "/publish", "topic=a&payload=1&apikey=nope")[0], 401)
+        self.assertEqual(self.request("POST", "/publish", "topic=a&payload=1&apikey=s3cret")[0], 200)
+        self.assertEqual(FakeClient.published, [("test/a", "1", 1, False)])
+
+    def test_legacy_get_retain_default_is_separate(self):
+        self.bridge.LEGACY_GET_RETAIN = True
+        self.request("GET", "/v1/messages?topic=cam&payload=ON&format=json")
+        self.request("GET", "/v1/messages?topic=cam&payload=ON&retain=0&format=json")
+        self.request("POST", "/v1/topics/meter/messages", "payload=7")
+        self.assertEqual([p[3] for p in FakeClient.published], [True, False, False])
+
+    def test_stats_and_page_show_recent_topics(self):
+        self.request("POST", "/v1/topics/meter/messages", "payload=7")
+        self.request("POST", "/v1/topics/meter/messages", "payload=8")
+        self.request("GET", "/v1/messages?topic=cam&payload=<b>&format=json")
+        status, data = self.request("GET", "/v1/stats")
+        st = json.loads(data)
+        self.assertEqual(status, 200)
+        self.assertEqual([(t["topic"], t["payload"], t["count"]) for t in st["topics"]],
+                         [("test/cam", "<b>", 1), ("test/meter", "8", 2)])
+        self.assertEqual((st["published"], st["failed"], st["mqtt_connected"]), (3, 0, True))
+        page = self.request("GET", "/")[1].decode()
+        self.assertIn("<code>test/meter</code>", page)
+        self.assertIn("&lt;b&gt;", page)
+        self.assertIn("3 published, 0 failed", page)
+
+
+class ShutdownTest(unittest.TestCase):
+    def test_sigterm_stops_the_server(self):
+        import signal, subprocess, time
+        code = ("import sys; sys.path.insert(0, 'tests'); import test_bridge as t; "
+                "b = t.load_bridge(); b.HTTP_PORT = 0; print('up', flush=True); b.run(); print('stopped', flush=True)")
+        proc = subprocess.Popen([sys.executable, "-c", code], cwd=ROOT, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True)
+        try:
+            self.assertEqual(proc.stdout.readline().strip(), "up")
+            time.sleep(0.5)
+            proc.send_signal(signal.SIGTERM)
+            out, _ = proc.communicate(timeout=5)
+        finally:
+            proc.kill()
+        self.assertIn("stopped", out)
+        self.assertEqual(proc.returncode, 0)
 
 
 if __name__ == "__main__":

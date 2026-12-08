@@ -12,11 +12,11 @@ Perfect for IoT integrations, webhooks, SIP phones, or simple testing.
 - **HTML Web UI** at `/` with a publish form and a usage guide filled in with the bridge's address and prefix
 - **Built-in security headers** (CSP, X-Content-Type-Options, Referrer-Policy, X-Frame-Options)
 - **Configurable maximum topic/payload length** for safety
-- **Persistent MQTT client** with reconnect backoff for resilience
+- **Persistent MQTT client** with reconnect backoff; starts without a broker and answers 503 instead of queueing while disconnected
 - **Threaded HTTP server** for concurrent requests
-- **Health & config endpoints** for monitoring
+- **Health, config and stats endpoints** for monitoring; the web UI shows the broker state and recent topics
 - **Optional API key & idempotency support**
-- **Docker-ready** with multi-stage build
+- **Docker-ready**: small Alpine image with a `HEALTHCHECK`
 
 ---
 
@@ -49,7 +49,9 @@ python http2mqtt.py
 docker build -t http2mqtt .
 
 # Run container
-docker run -d   --name http2mqtt   -p 8080:8080   -e MQTT_BROKER=yourmqttbroker.local   -e MQTT_PORT=1883   -e TOPIC_PREFIX=http2mqtt/   http2mqtt:latest
+docker run -d --name http2mqtt -p 8080:8080 \
+  -e MQTT_BROKER=yourmqttbroker.local -e MQTT_PORT=1883 -e TOPIC_PREFIX=http2mqtt/ \
+  http2mqtt:latest
 ```
 
 ### Docker Compose
@@ -85,6 +87,7 @@ Service is then available on `http://localhost:8080/`.
 | `MAX_PAYLOAD_LEN`     | `4096`          | Maximum allowed payload length (characters)|
 | `LOG_LEVEL`           | `INFO`          | `DEBUG` also logs every request and repeat |
 | `LOG_REPEAT_SECONDS`  | `60`            | Log an unchanged value on a topic at most once per this many seconds (`0` logs every message) |
+| `LEGACY_GET_RETAIN`   | *(empty)*       | Retain default for the GET form only (`0` or `1`); empty uses `MQTT_RETAIN`. Cameras and phones send events, which are better not retained |
 
 ---
 
@@ -96,7 +99,12 @@ If `API_KEY` is set, requests must authenticate.
 - **Legacy GET fallback (only for `/v1/messages` GET):** append `&apikey=<value>` to the URL.  
   This is accepted **only** when `API_KEY` is configured and **only** on the GET endpoint to support old devices that cannot set headers.
 
-> ⚠️ Use HTTPS. Query-string API keys can appear in logs or referrers.
+- **Web form:** shows an API key field; `/v1/stats` and the topic list on the page need the key too.
+
+The bridge masks `apikey=` in its own access log lines and compares keys in
+constant time.
+
+> ⚠️ Use HTTPS. Query-string API keys can still appear in proxy logs or referrers.
 
 Examples:
 
@@ -105,7 +113,10 @@ GET /v1/messages?topic=frontdoor-voip&payload=ip_changed&apikey=SECRET123
 ```
 
 ```bash
-curl -X POST http://localhost:8080/v1/messages   -H 'Content-Type: application/json'   -H 'X-API-Key: SECRET123'   -d '{"topic":"frontdoor-voip","payload":"ip_changed"}'
+curl -X POST http://localhost:8080/v1/messages \
+  -H 'Content-Type: application/json' \
+  -H 'X-API-Key: SECRET123' \
+  -d '{"topic":"frontdoor-voip","payload":"ip_changed"}'
 ```
 
 ---
@@ -169,7 +180,7 @@ publishes to `<prefix>garden/pump`. Extra form fields are ignored.
 | `topic` | query, body or path | — | Topic below the prefix, at most `MAX_TOPIC_LEN` characters; no `+` or `#` |
 | `payload` | query, body or `HTTP_PAYLOAD_HEADER` header | — | Message text, at most `MAX_PAYLOAD_LEN` characters, not empty |
 | `qos` | query or body | `MQTT_QOS` | 0 at most once, 1 at least once, 2 exactly once |
-| `retain` | query or body | `MQTT_RETAIN` | `1` keeps the last value on the broker (states, readings); `0` for events |
+| `retain` | query or body | `MQTT_RETAIN` (GET: `LEGACY_GET_RETAIN`) | `1` keeps the last value on the broker (states, readings); `0` for events |
 | `format=json` | GET query | — | JSON answer instead of HTML |
 | `X-API-Key` | header | — | Required when `API_KEY` is set |
 | `Idempotency-Key` | POST header | — | A repeat with the same key returns the first answer and does not publish again |
@@ -180,19 +191,22 @@ publishes to `<prefix>garden/pump`. Extra form fields are ignored.
 |---|---|
 | 200 | Published through GET or the web form |
 | 201 | Published through POST; the body holds the message |
-| 400 | Topic or payload missing or too long, or invalid JSON |
+| 400 | Topic or payload missing or too long, `+`/`#` in the topic, `qos` not 0..2, or invalid JSON |
 | 401 | API key missing or wrong |
-| 404 | Unknown path; a GET to `/v1/messages` needs both `topic` and `payload` |
+| 404 | Unknown path |
 | 415 | Body is neither JSON nor form data |
+| 413 | Body larger than topic + payload limits plus 4 KiB |
 | 500 | The MQTT client refused the message |
+| 503 | Not connected to the broker; nothing was published or queued, so the client can retry |
 
 ### Other endpoints
 
 | Endpoint | Answer |
 |---|---|
 | `GET /` | Web UI: publish form and usage guide |
-| `GET /v1/health` | `{"status":"ok"}` |
-| `GET /v1/config` | `{"topic_prefix":"home/","qos_default":1,"retain_default":true,"auth_required":false,"max_topic_len":512,"max_payload_len":4096}` |
+| `GET /v1/health` | `200 {"status":"ok","mqtt":"connected"}`, or `503 {"status":"degraded","mqtt":"disconnected"}`; the image's `HEALTHCHECK` uses it |
+| `GET /v1/config` | `{"topic_prefix":"home/","qos_default":1,"retain_default":true,"legacy_get_retain":true,"auth_required":false,"max_topic_len":512,"max_payload_len":4096}` |
+| `GET /v1/stats` | Broker connection, uptime, published/failed counters and per topic the last payload, time and count (needs the key when `API_KEY` is set) |
 | `GET /energy-export.js` | Energy LS110 history exporter, see below |
 
 ### Home Assistant
