@@ -172,6 +172,34 @@ class BridgeTest(unittest.TestCase):
             self.assertEqual(data, fh.read())
         self.assertEqual(self.request("GET", "/youless-export.js")[0], 404)
 
+    def test_page_documents_usage_with_the_address_and_prefix_in_use(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", "/", headers={"Host": "bridge.example:5001", "X-Forwarded-Proto": "https"})
+        response = conn.getresponse()
+        page = response.read().decode("utf-8")
+        conn.close()
+        self.assertEqual(response.status, 200)
+        self.assertIn("https://bridge.example:5001/v1/messages?topic=frontdoor/motion&amp;payload=ON", page)
+        self.assertIn("state_topic: test/frontdoor/motion", page)
+        self.assertIn("/v1/topics/watermeter/messages", page)
+        self.assertIn("<strong>not required</strong>", page)
+        self.assertNotIn("<script", page)
+
+    def test_page_escapes_the_host_header(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", "/", headers={"Host": "<b>x</b>"})
+        page = conn.getresponse().read().decode("utf-8")
+        conn.close()
+        self.assertNotIn("<b>x</b>", page)
+        self.assertIn("http://&lt;b&gt;x&lt;/b&gt;/v1/messages", page)
+
+    def test_config_lists_limits_and_auth(self):
+        status, data = self.request("GET", "/v1/config")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data), {"topic_prefix": "test/", "qos_default": 1, "retain_default": False,
+                                            "auth_required": False, "max_topic_len": 512,
+                                            "max_payload_len": 4096})
+
     def test_health(self):
         status, data = self.request("GET", "/v1/health")
         self.assertEqual((status, json.loads(data)), (200, {"status": "ok"}))

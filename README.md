@@ -9,7 +9,7 @@ Perfect for IoT integrations, webhooks, SIP phones, or simple testing.
 
 - **REST API** for clean integrations (`/v1/messages`, `/v1/topics/{topic}/messages`)
 - **Legacy GET fallback** for devices that cannot send POST (e.g. SIP phones)
-- **HTML Web UI** at `/` with a simple publish form and live feedback
+- **HTML Web UI** at `/` with a publish form and a usage guide filled in with the bridge's address and prefix
 - **Built-in security headers** (CSP, X-Content-Type-Options, Referrer-Policy, X-Frame-Options)
 - **Configurable maximum topic/payload length** for safety
 - **Persistent MQTT client** with reconnect backoff for resilience
@@ -112,68 +112,112 @@ curl -X POST http://localhost:8080/v1/messages   -H 'Content-Type: application/j
 
 ## 📝 Usage
 
-### 1. REST API
+Every request publishes one MQTT message. The topic you send goes under
+`TOPIC_PREFIX`: with prefix `home/`, `topic=frontdoor/motion` is published as
+`home/frontdoor/motion`. The web UI at `/` shows the same guide with the
+bridge's own address, prefix and defaults filled in, ready to copy.
 
-#### Publish message (generic)
-```bash
-POST /v1/messages
-Content-Type: application/json
+### Which form to use
 
-{
-  "topic": "frontdoor-voip",
-  "payload": "ip_changed",
-  "qos": 1,
-  "retain": false
-}
-```
+| Client | Form | Example |
+|---|---|---|
+| Camera, SIP phone, anything that only calls a URL | GET with query string | `GET /v1/messages?topic=frontdoor/motion&payload=ON` |
+| Scripts, Home Assistant, Node-RED | POST JSON | `POST /v1/messages` `{"topic":"…","payload":"…"}` |
+| Devices whose URL may not contain `?`, `&` or `=` (energy meters) | POST to a topic path | `POST /v1/topics/watermeter/messages` body `payload=1613760` |
+| Clients that can set a header but not a body | POST with payload header | `POST /v1/topics/doorbell/messages` + `x-payload: pressed` |
 
-#### Publish to specific topic
-```bash
-POST /v1/topics/frontdoor-voip/messages
-Content-Type: application/json
-
-{
-  "payload": "ip_changed",
-  "qos": 1,
-  "retain": 0
-}
-```
-
-#### Health check
-```bash
-GET /v1/health
-# → {"status":"ok"}
-```
-
-#### Config
-```bash
-GET /v1/config
-# → {"topic_prefix":"http2mqtt/","qos_default":1,"retain_default":true}
-```
-
----
-
-### 2. Legacy GET (for SIP phones or limited clients)
+### 1. GET with a query string (legacy devices)
 
 ```text
-GET /v1/messages?topic=frontdoor-voip&payload=ip_changed&qos=1&retain=0[&apikey=SECRET]
+GET /v1/messages?topic=frontdoor/motion&payload=ON[&qos=0..2][&retain=0|1][&format=json][&apikey=SECRET]
 ```
 
----
+The answer is the web page with a result banner, or JSON with `format=json` or
+`Accept: application/json`. URL-encode spaces and special characters. A stray
+second `?` (`?topic=a?payload=b`) is read as `&`.
 
-### 3. Web UI
+### 2. POST JSON
 
-Open in browser:
-
+```bash
+curl -X POST http://localhost:8080/v1/messages \
+  -H 'Content-Type: application/json' \
+  -d '{"topic":"frontdoor/motion","payload":"ON","qos":1,"retain":false}'
 ```
-http://localhost:8080/
+
+Answer `201 Created`:
+
+```json
+{"id":"3f2a9c1e5b7d4a60","topic":"home/frontdoor/motion","payload":"ON","qos":1,"retain":false,"result":{"success":true}}
 ```
 
-You get a simple form to publish MQTT messages and see success/failure in-page.
+A form body (`application/x-www-form-urlencoded`) works the same way.
 
----
+### 3. POST to a topic path
 
-### 4. Energy LS110 history export
+```bash
+curl -X POST http://localhost:8080/v1/topics/watermeter/messages -d 'payload=1613760'
+curl -X POST http://localhost:8080/v1/topics/doorbell/messages -H 'x-payload: pressed'
+```
+
+The topic in the path is URL-decoded, so `/v1/topics/garden%2Fpump/messages`
+publishes to `<prefix>garden/pump`. Extra form fields are ignored.
+
+### Parameters
+
+| Name | Where | Default | Meaning |
+|---|---|---|---|
+| `topic` | query, body or path | — | Topic below the prefix, at most `MAX_TOPIC_LEN` characters; no `+` or `#` |
+| `payload` | query, body or `HTTP_PAYLOAD_HEADER` header | — | Message text, at most `MAX_PAYLOAD_LEN` characters, not empty |
+| `qos` | query or body | `MQTT_QOS` | 0 at most once, 1 at least once, 2 exactly once |
+| `retain` | query or body | `MQTT_RETAIN` | `1` keeps the last value on the broker (states, readings); `0` for events |
+| `format=json` | GET query | — | JSON answer instead of HTML |
+| `X-API-Key` | header | — | Required when `API_KEY` is set |
+| `Idempotency-Key` | POST header | — | A repeat with the same key returns the first answer and does not publish again |
+
+### Status codes
+
+| Code | Meaning |
+|---|---|
+| 200 | Published through GET or the web form |
+| 201 | Published through POST; the body holds the message |
+| 400 | Topic or payload missing or too long, or invalid JSON |
+| 401 | API key missing or wrong |
+| 404 | Unknown path; a GET to `/v1/messages` needs both `topic` and `payload` |
+| 415 | Body is neither JSON nor form data |
+| 500 | The MQTT client refused the message |
+
+### Other endpoints
+
+| Endpoint | Answer |
+|---|---|
+| `GET /` | Web UI: publish form and usage guide |
+| `GET /v1/health` | `{"status":"ok"}` |
+| `GET /v1/config` | `{"topic_prefix":"home/","qos_default":1,"retain_default":true,"auth_required":false,"max_topic_len":512,"max_payload_len":4096}` |
+| `GET /energy-export.js` | Energy LS110 history exporter, see below |
+
+### Home Assistant
+
+Read what the bridge publishes with the MQTT integration:
+
+```yaml
+mqtt:
+  binary_sensor:
+    - name: Front door motion
+      state_topic: home/frontdoor/motion
+      payload_on: "ON"
+      off_delay: 30
+      device_class: motion
+  sensor:
+    - name: Water meter
+      state_topic: home/watermeter
+      unit_of_measurement: L
+      device_class: water
+      state_class: total_increasing
+```
+
+Watch all traffic: `mosquitto_sub -h <broker> -v -t 'home/#'`.
+
+### Energy LS110 history export
 
 `GET /energy-export.js` serves the script that the Data page of the patched
 Energy LS110 firmware loads. It runs in the browser, in the device's origin,
@@ -202,19 +246,6 @@ node tests/test_export.js               # exporter, against a model of the devic
 ```
 
 Neither needs a broker, a device or an extra package.
-
----
-
-## 🔑 Optional Features
-
-- **Idempotency**  
-  Add header `Idempotency-Key: <uuid>` to `POST /v1/messages` to avoid duplicate publishes.
-
-- **Payload override via header**  
-  You can override the payload with the `x-payload` header:
-  ```bash
-  curl -X POST http://localhost:8080/v1/messages     -H 'Content-Type: application/x-www-form-urlencoded'     -H 'x-payload: my_payload'     -d 'topic=test/topic'
-  ```
 
 ---
 
